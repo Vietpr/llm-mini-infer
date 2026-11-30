@@ -228,6 +228,8 @@ class EngineLoop:
                            encoder_images=s.encoder_images, encoder_tokens=s.encoder_tokens,
                            encoder_hits=s.encoder_hits, encoder_ns=c.encoder_ns,
                            step_encoder_ns=c.last_encoder_ns if report else 0,
+                           **(dict(zip(("step_rows", "step_verify", "step_drafts", "step_explicit", "step_sample_ns"),
+                                       c.last_shape, strict=True)) if report and report.step_id else {}),
                            step_rows_counts=list(c.rows_hist), step_rows_sum=c.rows_sum,
                            step_images_counts=list(c.images_hist), step_images_sum=c.images_sum,
                            page_waits=s.page_waits,
@@ -648,6 +650,7 @@ def engine_main(cfg: Config, ready: Connection, ipc_path: str, heartbeat: Any = 
                           penalties_vocab=caps.vocab_size if caps.penalties else 0,
                           compile_timeout_s=cfg.dev.structured_output.compile_timeout_s,
                           draft_counts=tuple(dsp.adaptive_counts or ()) if dsp.adaptive else (),
+                          draft_cap=tuple(dsp.adaptive_cap) if dsp.adaptive and dsp.adaptive_cap else None,
                           count_schedule=tuple(dsp.count_schedule or ()), mixed_draft_counts=caps.mixed_draft_counts)
         if grammars is not None:  # the scheduler refuses the EOS-free finish where it cannot keep its outputs
             so = cfg.dev.structured_output
