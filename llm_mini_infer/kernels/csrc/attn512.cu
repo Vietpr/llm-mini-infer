@@ -22,11 +22,11 @@
 // device row table, so a CUDA graph replays with new lengths. An item or group whose row is −1 is padding, and its CTA
 // exits.
 //
-// **CTA.** 4 warps. Warp w owns the QK dims [64 w, 64 w + 64) and [256 + 64 w, 256 + 64 w + 64), so each RoPE pair (d,
-// d + 256) stays in one thread. It also owns the output dims [128 w, 128 w + 128). Each tile has 16 keys,
-// double-buffered with cp.async in 16-byte chunks, XOR-swizzled by key against bank conflicts. Each warp computes its
-// partial S = Q Kᵀ (mma.sync m16n8k16). It builds K in registers from the V plane: × k_norm.weight, rotated where the
-// frequency is non-zero, rounded to BF16.
+// **CTA.** 4 warps. Warp w owns the QK dims 16 w + 64 j + [0, 16) for j = 0 to 3, and the same + 256, so each RoPE pair
+// (d, d + 256) stays in one thread and each warp's first k-step holds 16 of the dims Gemma 4 rotates (see ROT_STAGED).
+// It also owns the output dims [128 w, 128 w + 128). Each tile has 16 keys, double-buffered with cp.async in 16-byte
+// chunks, XOR-swizzled by key against bank conflicts. Each warp computes its partial S = Q Kᵀ (mma.sync m16n8k16). It
+// builds K in registers from the V plane: × k_norm.weight, rotated where the frequency is non-zero, rounded to BF16.
 //
 // The four partials sum through shared memory in a fixed order, so every warp gets the same S. Then come the online
 // softmax (fp32, exp2) and P V on the warp's output dims. Keys past the range are zero-filled (a stale page never
@@ -114,9 +114,11 @@ __device__ __forceinline__ uint32_t pack(float x, float y) {
 }
 
 // The kernel stages the rotating dims' cos and sin per tile. Gemma 4's full layers rotate the first 64 dims of each
-// 256-dim half (proportional RoPE). All of them sit in warp 0's dims, and warp 0's scattered table reads would be the
-// critical path of every tile (the kernel without rotation takes half the time). A row of 72 elements (64 staged plus a
-// pad) puts warp 0's reads of 8 keys at once on distinct banks. Wider rotations read the tables directly.
+// 256-dim half (proportional RoPE). Each warp's first k-step holds 16 of them, so the four warps share the rotation.
+// Were they all in one warp's dims, that warp's scattered table reads would be the critical path of every tile and keep
+// the other three waiting at the score barrier (the kernel without rotation takes half the time). A row of 72 elements
+// (64 staged plus a pad) puts a warp's reads of 8 keys at once on distinct banks. Wider rotations read the tables
+// directly.
 constexpr int ROT_STAGED = 64;
 constexpr int CS_STRIDE = 72;
 constexpr int CS_CHUNKS = ROT_STAGED * 2 / 16;  // 16-byte chunks of a staged row
@@ -197,19 +199,19 @@ __global__ void __launch_bounds__(THREADS, 2)
     *reinterpret_cast<uint4*>(sm.kv[0] + swz(r, ch)) = v;
   }
   __syncthreads();
-  uint32_t qa[8][4];  // k-steps 0-3: the low half's dims 64 w + 16 j; k-steps 4-7: the same dims + 256
+  uint32_t qa[8][4];  // k-steps 0-3: the low half's dims 16 w + 64 j; k-steps 4-7: the same dims + 256
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
-    const int dim = (j < 4 ? 0 : HALF) + 64 * warp + 16 * (j & 3);
+    const int dim = (j < 4 ? 0 : HALF) + 16 * warp + 64 * (j & 3);
     const int r = (lane & 7) + 8 * ((lane >> 3) & 1);
     const int ch = dim / 8 + (lane >> 4);
     ldsm_x4(smem_u32(sm.kv[0] + swz(r, ch)), qa[j][0], qa[j][1], qa[j][2], qa[j][3]);
   }
-  // This thread's k_norm weights: per low k-step j, dims (64 w + 16 j) + 2 t4 + {0, 1} and + 8 + {0, 1}; and + 256.
+  // This thread's k_norm weights: per low k-step j, dims (16 w + 64 j) + 2 t4 + {0, 1} and + 8 + {0, 1}; and + 256.
   float wl[4][4], wh[4][4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const int d = 64 * warp + 16 * j + 2 * t4;
+    const int d = 16 * warp + 64 * j + 2 * t4;
     wl[j][0] = bf2f(kw[d]);
     wl[j][1] = bf2f(kw[d + 1]);
     wl[j][2] = bf2f(kw[d + 8]);
@@ -340,7 +342,7 @@ __global__ void __launch_bounds__(THREADS, 2)
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const int dl = 64 * warp + 16 * j;  // first dim of the low k-step; its RoPE pair is dl + 256
+      const int dl = 16 * warp + 64 * j;  // first dim of the low k-step; its RoPE pair is dl + 256
       uint32_t ul[4], uh[4];
       {
         const int r = (lane & 7) + 8 * (lane >> 4);
