@@ -114,10 +114,11 @@ __device__ __forceinline__ uint32_t pack(float x, float y) {
 }
 
 // The kernel stages the rotating dims' cos and sin per tile. Gemma 4's full layers rotate the first 64 dims of each
-// 256-dim half (proportional RoPE). Each warp's first k-step holds 16 of them, so the four warps share the rotation: in
-// one warp's dims it would keep the other three waiting at the score barrier. Scattered table reads would be the
-// critical path of every tile (the kernel without rotation takes half the time). A row of 72 elements (64 staged plus a
-// pad) puts a warp's reads of 8 keys at once on distinct banks. Wider rotations read the tables directly.
+// 256-dim half (proportional RoPE). Each warp's first k-step holds 16 of them, so the four warps share the rotation.
+// Were they all in one warp's dims, that warp's scattered table reads would be the critical path of every tile and keep
+// the other three waiting at the score barrier (the kernel without rotation takes half the time). A row of 72 elements
+// (64 staged plus a pad) puts a warp's reads of 8 keys at once on distinct banks. Wider rotations read the tables
+// directly.
 constexpr int ROT_STAGED = 64;
 constexpr int CS_STRIDE = 72;
 constexpr int CS_CHUNKS = ROT_STAGED * 2 / 16;  // 16-byte chunks of a staged row
