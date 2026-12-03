@@ -27,7 +27,7 @@ A request takes this path:
 5. The frontend detokenizes the new tokens and streams them to the client ([Detokenizing and stop strings](#detokenizing-and-stop-strings)).
 
 ```
-                 ┌────────────── frontend processes (one by default) ───────────────┐
+                 ┌──────────────────────── frontend process ────────────────────────┐
  HTTP / SSE ───► │ api     chat completions · tokenize · models · health · metrics  │
                  │ render  chat template (Jinja) · tokenizer                        │
                  │ images  fetch · format and stored size · sizing · pool jobs      │
@@ -58,19 +58,19 @@ A request takes this path:
 
 One server is the launcher and up to three kinds of processes that it starts with `spawn`:
 
-- **The launcher** is the main process. It downloads the model (and a drafter, `speculative.model`) when given as a Hugging Face repo id, derives the configuration, starts the image pool, the engine and the frontends in that order, and supervises them: it is the only process a supervisor signals, and it runs drains, stops and the engine's watchdog ([Health, drain and restarts](operations.md#health-drain-and-restarts)).
+- **The launcher** is the main process. It downloads the model (and a drafter, `speculative.model`) when given as a Hugging Face repo id, derives the configuration, starts the image pool, the engine and the frontend in that order, and supervises them: it is the only process a supervisor signals, and it runs drains, stops and the engine's watchdog ([Health, drain and restarts](operations.md#health-drain-and-restarts)).
 - **The engine** loads the model, sizes the pools from the runner's report, warms up, and then runs the step loop. Its one thread stamps a heartbeat in shared memory every loop turn, which the watchdog reads.
-- **Frontends** (`server.num_frontends`) serve HTTP. Each binds its own socket on the server's port with `SO_REUSEPORT`, so the kernel spreads connections across them, and each has its own link to the engine. A frontend starts, with the engine's effective configuration, only once the engine is warm, so nothing is routed to a server before it can serve.
+- **The frontend** serves HTTP, with one link to the engine. It starts, with the engine's effective configuration, only once the engine is warm, so nothing is routed to a server before it can serve.
 - **The image pool**, with images on, decodes and resizes images on the CPU ([The image pool](#the-image-pool)).
 
 ### Frontend and engine messages
 
-Every frontend pushes into the engine's one ZMQ `ipc://` input socket (the launcher too, for `Shutdown`), and the engine pushes each frontend's outputs into a socket of its own. Messages are msgspec Structs (`array_like`, `gc=False`) behind a one-byte type frame; numpy arrays of 256 bytes or more travel as zero-copy frames. The frontend reads engine outputs from a callback on the socket's file descriptor, not through `zmq.asyncio`, which keeps the first token's path short.
+The frontend pushes into the engine's ZMQ `ipc://` input socket (the launcher too, for `Shutdown`), and the engine pushes its outputs into another. Messages are msgspec Structs (`array_like`, `gc=False`) behind a one-byte type frame; numpy arrays of 256 bytes or more travel as zero-copy frames. The frontend reads engine outputs from a callback on the socket's file descriptor, not through `zmq.asyncio`, which keeps the first token's path short.
 
 - **Frontend to engine:** `AddRequest` (a request's token ids, parameters, image references, cache keys and grammar), `Abort` and `Ack`.
-- **Engine to frontend:** `StepOutputs`, at most one per step for each frontend with results in it: each request's new tokens (and their logprobs, if it asked) and finish reason, the cached-token count on its first output, the engine's statistics, and the requests whose pixels the frontend may free.
+- **Engine to frontend:** `StepOutputs`, at most one per step: each request's new tokens (and their logprobs, if it asked) and finish reason, the cached-token count on its first output, the engine's statistics, and the requests whose pixels the frontend may free.
 - **Pixels never travel over ZMQ.** The image pool writes them into a shared-memory arena, and a request carries handles into it.
-- **Backpressure:** the engine never blocks on a frontend. A frontend acknowledges the outputs it has processed, and one that falls too far behind gets no new admissions until it catches up; nothing is dropped.
+- **Backpressure:** the engine never blocks on the frontend. The frontend acknowledges the outputs it has processed, and while it is too far behind nothing new is admitted until it catches up; nothing is dropped.
 
 ### Who finishes a request
 
@@ -84,17 +84,17 @@ The engine's loop runs one step ahead of the GPU:
 
 ```
 loop:
-  poll the frontends (non-blocking): new requests, aborts, acks
+  poll the frontend (non-blocking): new requests, aborts, acks
   schedule step N+1 → StepPlan (struct-of-arrays: pages, state ops, checkpoints)
   runner.launch_forward(N+1)          # small host-to-device copies; graph replay or eager
   wait for step N's tokens            # an event on the copy stream: the host waits here while N runs
   process N: request state (vectorized), grammars, finishes, frees, decode checkpoints
-  send StepOutputs(N) to the frontends
+  send StepOutputs(N) to the frontend
   if N+1 has constrained requests: fill their grammar masks from N's tokens (llguidance, GIL released)
   runner.launch_sample(N+1)           # a split step's sampling and drafts (a fused step's ran in its forward)
 ```
 
-When there is nothing to run, the loop blocks on the ZMQ poll, which also watches a pipe that the end of a grammar build writes to, so the loop wakes at once; while builds are its only work it blocks instead of turning. On Linux the engine thread is pinned to one core and each frontend to one below it. The engine and the frontends spin-poll while requests are in flight and for a short time after, so a request that arrives during traffic does not wait for an idle core to wake up.
+When there is nothing to run, the loop blocks on the ZMQ poll, which also watches a pipe that the end of a grammar build writes to, so the loop wakes at once; while builds are its only work it blocks instead of turning. On Linux the engine thread is pinned to one core and the frontend to the one below it. The engine and the frontend spin-poll while requests are in flight and for a short time after, so a request that arrives during traffic does not wait for an idle core to wake up.
 
 **The cost of staying ahead** is at most one step of time to first token: a request that arrives while step N runs is planned into N+2. A finish costs at most one wasted step, and the scheduler avoids even that where it can: a request gets another row only while the rows in flight cannot reach its `max_tokens`, and a step that would serve only grammars about to end is skipped ([Structured output](#structured-output)).
 
@@ -226,7 +226,7 @@ The runner (`llm_mini_infer/runner/cuda/`) owns the model, the device pools and 
 
 Plain `nn.Module`s that get their batch metadata from a per-step context (`models.qwen3_5.backend.ForwardContext`, Gemma 4's `Gemma4Context`). One subpackage per architecture; `models/common.py` holds the helpers both use. transformers is never imported on the serving path: configurations are read as JSON, and the chat template environment and the tokenizer are loaded directly.
 
-- **Gemma 4** (`llm_mini_infer/models/gemma4/`: `model`, `vision`, `assistant`, `backend`): the dense 31B instruction model. Five sliding layers (head dim 256) come before each full layer (head dim 512), whose K and V come from one projection (`attention_k_eq_v`). The KV pool stores only V for the full layers; the attention kernel derives K from it per key, which halves those layers' KV memory and reads. Its assistant drafter is a separate checkpoint (`speculative.model`).
+- **Gemma 4** (`llm_mini_infer/models/gemma4/`: `model`, `vision`, `assistant`, `backend`): the dense 31B instruction model. Five sliding layers (head dim 256) come before each full layer (head dim 512), whose K and V come from one projection (`attention_k_eq_v`). The KV pool stores only V for the full layers; the attention kernel derives K from it per key, which halves those layers' KV memory and reads. Its assistant drafter is a separate checkpoint (`speculative.model`). The last layer is a full layer: in prefill and mixed steps it runs on the rows whose final hidden state is read (the sample tokens and each row's last token), and every other token only stores its V (`runner/cuda/gemma.py`; the full forward where that is not shown to keep the bits, such as PRECISE rows or BF16 projections).
 - **Qwen3.8** (`llm_mini_infer/models/qwen3_5/`: `model`, `vision`, `backend`): the hybrid Qwen3.5 architecture (`Qwen3_5ForConditionalGeneration`), in which every fourth layer is gated full attention and the others are Gated DeltaNet (GDN) layers, plus the checkpoint's MTP layer.
 - **Numerics.** The text models follow vLLM's CUDA path, rounding where it rounds, so differences between the two engines are limited by batch noise and not by rounding choices, except in Qwen3.8's prefills of few sequences, where the reference lets FlashInfer's GDN prefill pick its route (on SM120 the context-parallel one) and this engine forces the per-sequence one, so the two can round differently; the vision towers follow transformers'. Each fused kernel rounds where its torch reference rounds and only the order of its reductions differs, but for the GDN decode, verify and fold kernels, which keep that engine's arithmetic (fast exp).
 
@@ -242,7 +242,7 @@ Plain `nn.Module`s that get their batch metadata from a per-step context (`model
 
 | Function | Kernel |
 |---|---|
-| Attention | FlashInfer for head dims up to 256 (prefill, decode, Gemma 4's sliding window). Gemma 4's full layers (head dim 512: FlashInfer's SM120 path for it would need a separate V plane) run `attn512`, our split-KV kernel with BF16 tensor cores that builds K from the stored V in registers, over BF16 pages or FP8 ones (each tile converted once to the BF16 tile in shared memory: the BF16 path's bits for the same values) |
+| Attention | FlashInfer for head dims up to 256 (prefill, decode, Gemma 4's sliding window). Gemma 4's full layers (head dim 512: FlashInfer's SM120 path for it would need a separate V plane) run `attn512`, our split-KV kernel with BF16 tensor cores that builds K from the stored V in registers, over BF16 pages or FP8 ones (each tile converted once to the BF16 tile in shared memory: the BF16 path's bits for the same values); in a launch of many decode rows under the fixed split, each split group's last CTA to finish merges the group's partials with the merge kernel's arithmetic, and no merge kernel runs |
 | Batch-invariant attention | `attn_window`, our kernel for Gemma 4's sliding layers and, with no window, Qwen3.8's full layers ([Batch invariance](#batch-invariance)) |
 | GDN prefill | FlashInfer's chunked GDN kernel on its per-sequence route at every step (its context-parallel route is no more accurate and slower at the default budget's chunk sizes), reading and writing each row's state slot in place |
 | GDN decode and MTP verify | vLLM's fused GDN decode kernel, adapted into our library, and our verify kernel on its arithmetic |
@@ -349,7 +349,7 @@ So with an FP8 checkpoint and no PRECISE rows, on steps the sparse head takes, w
 
 ### The image pool
 
-- **Sizing.** A pool of processes, each with one torch thread. By default, the CPU budget (the cgroup's quota, else the affinity mask; not `os.cpu_count()`) less the cores of the engine and the frontends, between 1 and 8; `images.workers` sets it.
+- **Sizing.** A pool of processes, each with one torch thread. By default, the CPU budget (the cgroup's quota, else the affinity mask; not `os.cpu_count()`) less the cores of the engine and the frontend, between 1 and 8; `images.workers` sets it.
 - **Work.** A worker decodes with Pillow, applies Pillow's EXIF orientation, composites a transparent image onto white as vLLM does, and resizes with the uint8 antialiased bicubic resize, which reproduces the reference image processors' pixels exactly. It writes uint8 pixels into the shared-memory arena, and answers with whether it turned the image. The arena has no name (a memfd on Linux): the launcher hands the workers and the engine its descriptor, and the memory returns when they exit.
 - **The orientation is the decode's.** The frontend reads only an image's format and stored size, and sizes it as stored: a family's sizing is symmetric under a transpose, so the token count and the arena range hold whichever way Pillow turns the image. The worker turns the resize target with the image, after checking that the family sizes the turned image as the turned target (otherwise the image fails with a 400 before its pixels are written). The frontend hashes the image's bytes while the pool decodes it (off its event loop from 256 KiB) and finishes the hash with the oriented size once the worker answered. So the frontend's event loop never reads EXIF or XMP, and the probe it does run reads a bounded part of the header (`vision/probe.py`).
 - **The frontend waits for the pool,** so the engine never sees a request without its pixels. The pixels stay in the arena while the request is in the engine, since an eviction from the encoder cache or a preemption may need them again; once it has left and its last step has completed, the frontend frees them.
