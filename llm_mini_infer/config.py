@@ -71,7 +71,7 @@ class SchedulerConfig(_Group):
     # running request a page shortage preempts first; a waiting request never preempts a running one
     policy: Literal["fcfs", "priority"] = "fcfs"
     seed: int | None = None  # seeds the per-request seeds drawn for requests without one
-    # vLLM's queue caps (None: off), checked by each frontend before a chat completion's response starts: past one, a
+    # vLLM's queue caps (None: off), checked by the frontend before a chat completion's response starts: past one, a
     # 503 the client can retry on another instance. The requests in flight, waiting or running: size it as
     # max_num_seqs plus the queue depth wanted
     max_num_queued_reqs: int | None = None
@@ -138,7 +138,7 @@ class ImageConfig(_Group):
     # Only these hostnames, exactly, on the URL and on every redirect (vLLM's --allowed-media-domains); empty: any
     allowed_domains: list[str] = []
     fetch_timeout_s: float = 10.0  # an http(s) image's whole download
-    workers: int | None = None  # image pool processes; default: the CPU quota after the engine and frontends, capped
+    workers: int | None = None  # image pool processes; default: the CPU quota after the engine and frontend, capped
 
 
 class StructuredOutputConfig(_Group):
@@ -202,7 +202,6 @@ class RunnerConfig(_Group):
 class ServerConfig(_Group):
     host: str = "0.0.0.0"
     port: int = 8000
-    num_frontends: int | None = None  # default 1 (one GPU); N processes share the port with SO_REUSEPORT
     drain_timeout_s: float = 30.0  # how long a drain waits for in-flight requests (then aborts them)
     # After SIGTERM: keep serving new requests this long while /health reports 503, so a load balancer that
     # health-checks stops routing here before the server refuses them (a balancer that does not retry a 503 would
@@ -212,7 +211,6 @@ class ServerConfig(_Group):
     # Stop as on SIGTERM when the process that started the server exits: for a supervisor that is not PID 1 and may die
     # without stopping it (a test runner, a script). Off, the server outlives its parent, as one started with nohup.
     stop_with_parent: bool = False
-    request_id_header: bool = True  # echo X-Request-Id on every response, as vLLM's --enable-request-id-headers
     # Chat completions' `logprobs` and `top_logprobs` (at most 20: the OpenAI API's bound). Off (a request that
     # asks is a 400), the head runs as without them; on, the CUDA runner keeps its head's logits in a buffer of
     # max_num_seqs x (1 + k) x the vocabulary in fp32, taken from the KV pool (403 MB at 64 sequences, k = 5 and a
@@ -417,7 +415,7 @@ class DevRunnerConfig(_Group):
 
 
 class DevServerConfig(_Group):
-    cpus: list[int] | None = None  # cores for the frontend processes, one each (Linux); default: below the engine's
+    cpu: int | None = None  # core for the frontend process (Linux); default: the one below the engine's
     spin_ms: float | None = None  # poll instead of sleeping while requests are in flight and this long after
 
 
@@ -519,6 +517,7 @@ RETIRED: dict[tuple[str, str | None], str] = {
     ("dev.runner.cuda.fp8_gemm", "flashinfer"): "the FP8 GEMMs take auto, cutlass, sglang or torch",
     ("dev.runner.cuda.always_split", None): "the split follows structured output: on, every step runs as a forward "
                                             "graph and a sampling graph; off, every step is fused",
+    ("dev.server.cpus", None): "one frontend process: dev.server.cpu pins it",
 }
 
 
@@ -536,10 +535,45 @@ def _retired(data: dict[str, Any]) -> list[str]:
     return out
 
 
+# Operator settings retired after 0.8.0 (CHANGELOG.md): the values their old default took (the last one shown) and what
+# holds now. For one minor release a file or an override that sets one to its old default loads without it, with a
+# warning; any other value is refused naming the release. Then each goes, and the schema refuses it as unknown
+RETIRED_OPERATOR: dict[str, tuple[tuple[Any, ...], str]] = {
+    "server.num_frontends": ((None, 1), "one frontend process serves"),
+    "server.request_id_header": ((True,), "X-Request-Id is always echoed"),
+}
+
+
+def _retired_operator(data: dict[str, Any]) -> None:
+    """The retired operator settings (`RETIRED_OPERATOR`) a file or override sets: each at its old default is taken out
+    of `data` with a warning; any other value is a ValueError that names the release."""
+    warned, refused = [], []
+    for name, (olds, now) in RETIRED_OPERATOR.items():
+        *parents, leaf = name.split(".")
+        node: Any = data
+        for p in parents:
+            node = node.get(p) if isinstance(node, dict) else None
+        if not isinstance(node, dict) or leaf not in node:
+            continue
+        value = node[leaf]
+        if any(value is old or (type(value) is type(old) and value == old) for old in olds):  # True is not 1
+            del node[leaf]
+            warned.append(f"{name}: retired after 0.8.0 ({now}): ignored at its old default; remove it")
+        else:
+            refused.append(f"{name} {json.dumps(value, default=str)}: retired after 0.8.0 ({now}): only its old "
+                           f"default, {json.dumps(olds[-1])}, is still accepted; remove it")
+    for warning in warned:  # also beside a refusal: both are to fix
+        log.warning("%s", warning)
+    if refused:
+        raise ValueError(f"invalid configuration: {'; '.join(refused)}")
+
+
 def load(path: str | None, overrides: dict[str, Any]) -> Config:
-    """YAML file, then dotted overrides (`scheduler.max_num_seqs: 128`), validated against the schema. The state
-    fields are refused (a value there would be used as given, or overwritten), and so are dev settings given outside
-    the dev group, naming where they go, and dev settings or values removed after 0.8.0, naming what holds now."""
+    """YAML file, then dotted overrides (`scheduler.max_num_seqs: 128`), validated against the schema. An operator
+    setting retired after 0.8.0 is dropped with a warning at its old default and refused at any other value, first.
+    The state fields are refused (a value there would be used as given, or overwritten), and so are dev settings given
+    outside the dev group, naming where they go, and dev settings or values removed after 0.8.0, naming what holds
+    now."""
     data: dict[str, Any] = {}
     if path:
         try:
@@ -556,6 +590,7 @@ def load(path: str | None, overrides: dict[str, Any]) -> Config:
             if not isinstance(node, dict):
                 raise ValueError(f"override {dotted}: {p} is not a group")
         node[leaf] = value
+    _retired_operator(data)
     state = sorted(k for k in data if k in STATE_FIELDS)
     if state:
         raise ValueError(f"invalid configuration: {', '.join(state)}: the server's own state (derived from the model "
@@ -739,20 +774,16 @@ def derive(cfg: Config) -> Config:
 
     cfg.cpu_budget, why = cgroup_cpu_quota()
     reasons["cpu_budget"] = why
-    if cfg.server.num_frontends is None:
-        cfg.server.num_frontends = 1
-        reasons["server.num_frontends"] = (f"1 for one GPU; CPU budget {cfg.cpu_budget:g} "
-                                           f"(each frontend takes a core of it)")
     linux = sys.platform == "linux" and hasattr(os, "sched_getaffinity")
     ds, de = cfg.dev.server, cfg.dev.engine
     if de.cpu is None and linux:
         de.cpu = max(os.sched_getaffinity(0))
         reasons["dev.engine.cpu"] = "the last CPU in the affinity mask"
-    if ds.cpus is None and linux and de.cpu is not None:
+    if ds.cpu is None and linux and de.cpu is not None:
         allowed = sorted(c for c in os.sched_getaffinity(0) if c < de.cpu)
-        if len(allowed) >= cfg.server.num_frontends:
-            ds.cpus = allowed[-cfg.server.num_frontends:][::-1]
-            reasons["dev.server.cpus"] = "the CPUs just below the engine's"
+        if allowed:
+            ds.cpu = allowed[-1]
+            reasons["dev.server.cpu"] = "the CPU just below the engine's"
     # A warm core on the TTFT path: on a Linux VM an idle core takes longer over a request's CPU work (clocking down,
     # waking the vCPU). Spinning costs the frontend's and the engine's core while there is traffic, and nothing when
     # there is none.
@@ -1277,11 +1308,10 @@ def _derive_images(cfg: Config, model_dir: Path, reasons: dict[str, str]) -> Non
     elif dim.encoder_cache_tokens < dim.encoder_budget:
         raise ValueError("dev.images.encoder_cache_tokens must be at least dev.images.encoder_budget")
     if im.workers is None:
-        free = int(cfg.cpu_budget) - 1 - (cfg.server.num_frontends or 1)
+        free = int(cfg.cpu_budget) - 2
         im.workers = max(1, min(POOL_WORKERS_MAX, free))
-        reasons["images.workers"] = (f"the CPU budget {cfg.cpu_budget:g} minus the engine's core and "
-                                     f"{cfg.server.num_frontends or 1} frontend core(s), at most {POOL_WORKERS_MAX}: "
-                                     "one process and one thread each")
+        reasons["images.workers"] = (f"the CPU budget {cfg.cpu_budget:g} minus the engine's core and the frontend's, "
+                                     f"at most {POOL_WORKERS_MAX}: one process and one thread each")
 
 
 def effective_lines(cfg: Config) -> list[str]:
